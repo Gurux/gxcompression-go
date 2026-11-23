@@ -1,0 +1,4 @@
+coverage.out
+/.svn
+*_test.go
+/testdata
