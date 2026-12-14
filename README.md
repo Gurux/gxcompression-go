@@ -23,17 +23,38 @@ the codec; a single instance handles one operation at a time.
 
 | Option | Default | Accepted values |
 | --- | --- | --- |
+| Mode | Packet | Packet or Stream |
 | DefaultCodewordSize | 6 | 6–16 bits |
 | DefaultOrdinalSize | 7 | 7–8 bits |
 | MaxCodewords | 1024 | 256–65535, including control codes |
 | MaximumStringLength | 255 | 46, 78, 142, 255 bytes |
-| HistoryLimit | 3072 | At least 512 bytes |
+| HistoryLimit | 3072 | At least 512 bytes in Stream mode, ignored in Packet mode |
 | Hex | false | Force hexadecimal diagnostic values |
+
+**The default has changed to Packet**, matching Gurux.Compression.Net.
+Each call processes one independent packet, such as a complete DLMS/COSEM PDU.
+Packet mode keeps the entire packet as history and continues using existing
+entries when the dictionary fills. It rejects REINIT, missing FLUSH, nonzero
+padding and trailing bytes. Limit reader input to one packet, since Encode
+buffers it through EOF and Decode checks EOF after FLUSH.
+
+For previous Go behavior, including reading older data with REINIT, use
+Stream mode on both sides.
+
+```go
+opts := compression.DefaultOptions()
+opts.Mode = compression.Stream
+encoder, err := compression.NewEncoder(opts)
+if err != nil {
+    return err
+}
+return encoder.Encode(ctx, dst, src)
+```
 
 Use `Encoder.Encode(ctx, dst, src)` and `Decoder.Decode(ctx, dst, src)` for
 streams. They leave both streams open and propagate I/O errors. Input and
 output must be distinct; aliases hidden behind different wrappers cannot be
-detected. Input may be buffered ahead. Encoding buffers at most
+detected. Input may be buffered ahead. In Stream mode, encoding buffers at most
 `min(HistoryLimit, 65536)` input bytes, plus dictionary and I/O buffers; decoding
 keeps the current history window and dictionary. Stream output matches the
 .NET stream overload, including REINIT at input block boundaries. When history

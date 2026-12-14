@@ -39,10 +39,21 @@ var ErrInvalidOptions = errors.New("compression: invalid options")
 // Truncation errors also wrap io.ErrUnexpectedEOF.
 var ErrInvalidData = errors.New("compression: invalid V.44 data")
 
+// CompressionMode selects the V.44 framing rules.
+type CompressionMode int
+
+const (
+	// Stream uses bounded history and allows REINIT.
+	Stream CompressionMode = iota
+	// Packet processes one independent packet per call.
+	Packet
+)
+
 // Options configures both ends of a V.44 exchange. Peers must agree on all
 // numeric settings. Use [DefaultOptions] before changing individual settings;
 // constructors require every numeric field to be valid.
 type Options struct {
+	Mode CompressionMode
 	// DefaultCodewordSize is the initial codeword width, from 6 through 16 bits.
 	DefaultCodewordSize int
 	// DefaultOrdinalSize is the initial literal width, either 7 or 8 bits.
@@ -51,7 +62,7 @@ type Options struct {
 	MaxCodewords int
 	// MaximumStringLength is 46, 78, 142 or 255 bytes.
 	MaximumStringLength int
-	// HistoryLimit bounds decoded history between REINIT controls (at least 512).
+	// HistoryLimit bounds Stream history (at least 512). Packet ignores it.
 	HistoryLimit int
 	// Hex formats diagnostic values as hexadecimal even for ASCII input.
 	Hex bool
@@ -59,7 +70,7 @@ type Options struct {
 
 // DefaultOptions returns the configuration used by Gurux.Compression.Net.
 func DefaultOptions() Options {
-	return Options{DefaultCodewordSize: 6, DefaultOrdinalSize: 7, MaxCodewords: 1024, MaximumStringLength: 255, HistoryLimit: 3072}
+	return Options{Mode: Packet, DefaultCodewordSize: 6, DefaultOrdinalSize: 7, MaxCodewords: 1024, MaximumStringLength: 255, HistoryLimit: 3072}
 }
 
 // Validate checks all settings and returns an error wrapping [ErrInvalidOptions]
@@ -74,7 +85,9 @@ func (o Options) Validate() error {
 		return fmt.Errorf("%w: MaxCodewords must be 256..65535", ErrInvalidOptions)
 	case o.MaximumStringLength != 46 && o.MaximumStringLength != 78 && o.MaximumStringLength != 142 && o.MaximumStringLength != 255:
 		return fmt.Errorf("%w: MaximumStringLength must be 46, 78, 142 or 255", ErrInvalidOptions)
-	case o.HistoryLimit < 512:
+	case o.Mode != Packet && o.Mode != Stream:
+		return fmt.Errorf("%w: unsupported compression mode", ErrInvalidOptions)
+	case o.Mode == Stream && o.HistoryLimit < 512:
 		return fmt.Errorf("%w: HistoryLimit must be at least 512", ErrInvalidOptions)
 	}
 	return nil

@@ -254,7 +254,8 @@ func (e *Encoder) Compress(input []byte) ([]byte, error) {
 // Compress encodes input using default options.
 func Compress(input []byte) ([]byte, error) { var e Encoder; return e.Compress(input) }
 
-// Encode compresses src into dst, leaving both open. It uses input blocks of
+// Encode compresses src into dst, leaving both open. Packet mode buffers all
+// input. Stream mode uses input blocks of
 // min(HistoryLimit, 65536) bytes and REINIT between blocks. Consequently its
 // output can differ from Compress when HistoryLimit exceeds 65536; both decode
 // identically. It propagates I/O, context and trace errors without wrapping.
@@ -275,6 +276,28 @@ func (e *Encoder) Encode(ctx context.Context, dst io.Writer, src io.Reader) erro
 	reader := bufio.NewReader(&checkedReader{ctx: ctx, input: src})
 	output := bufio.NewWriter(dst)
 	w := &bitWriter{output: output}
+	if e.options.Mode == Packet {
+		input, err := io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+		if err := e.compressBlock(ctx, w, input, true, nil); err != nil {
+			return err
+		}
+	} else if err := e.encodeStream(ctx, w, reader); err != nil {
+		return err
+	}
+	w.align()
+	if w.err != nil {
+		return w.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return output.Flush()
+}
+
+func (e *Encoder) encodeStream(ctx context.Context, w *bitWriter, reader *bufio.Reader) error {
 	block := make([]byte, min(e.options.HistoryLimit, 65536))
 	for {
 		if err := ctx.Err(); err != nil {
@@ -303,29 +326,28 @@ func (e *Encoder) Encode(ctx context.Context, dst io.Writer, src io.Reader) erro
 			return w.err
 		}
 		if final {
-			break
+			return nil
 		}
 	}
-	w.align()
-	if w.err != nil {
-		return w.err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return output.Flush()
 }
 
 func (e *Encoder) compressBlock(ctx context.Context, w *bitWriter, input []byte, flush bool, compressed *bytes.Buffer) (err error) {
 	e.Reset()
 	e.diagnosticInput = input
-	history, historyStart, end := 0, 0, min(len(input), e.options.HistoryLimit)
-	// Keep only a detached copy of the final history window for lazy diagnostics.
+	history, historyStart, end := 0, 0, len(input)
+	if e.options.Mode == Stream {
+		end = min(end, e.options.HistoryLimit)
+	}
+	// Nodes are added in input order. Once the dictionary freezes, later
+	// packet bytes are never needed for lazy diagnostic values.
 	defer func() {
-		if e.diagnosticInput != nil {
-			e.diagnosticInput = append([]byte(nil), input[historyStart:end]...)
-			e.diagnosticOffset = historyStart
+		if e.diagnosticInput == nil || len(e.nodes) == 0 {
+			e.diagnosticInput = nil
+			return
 		}
+		last := e.nodes[len(e.nodes)-1]
+		e.diagnosticInput = bytes.Clone(input[historyStart : last.diagnosticStart+last.diagnosticLength])
+		e.diagnosticOffset = historyStart
 	}()
 	notify := func(op Operation, value any, index int) error {
 		return e.notify(op, value, index, w, compressed, input)
@@ -341,7 +363,7 @@ func (e *Encoder) compressBlock(ctx context.Context, w *bitWriter, input []byte,
 		if w.err != nil {
 			return w.err
 		}
-		if i == end || 4+len(e.nodes) >= e.options.MaxCodewords {
+		if e.options.Mode == Stream && (i == end || 4+len(e.nodes) >= e.options.MaxCodewords) {
 			w.write(1, 1)
 			w.write(3, e.codewordSize)
 			e.Reset()
@@ -354,6 +376,7 @@ func (e *Encoder) compressBlock(ctx context.Context, w *bitWriter, input []byte,
 				return err
 			}
 		}
+		canAdd := 4+len(e.nodes) < e.options.MaxCodewords
 		ch := input[i]
 		history++
 		head := e.roots[ch]
@@ -364,12 +387,14 @@ func (e *Encoder) compressBlock(ctx context.Context, w *bitWriter, input []byte,
 		if match < 0 {
 			e.writeOrdinal(w, ch, previous)
 			previous = Ordinal
-			nodeIndex := e.appendNode(i+1, 1, i, 1, Ordinal)
-			if i+1 < len(input) {
-				if head == 0 {
-					e.roots[ch] = nodeIndex + 4
-				} else {
-					e.linkSibling(head, nodeIndex+4)
+			if canAdd {
+				nodeIndex := e.appendNode(i+1, 1, i, 1, Ordinal)
+				if i+1 < len(input) {
+					if head == 0 {
+						e.roots[ch] = nodeIndex + 4
+					} else {
+						e.linkSibling(head, nodeIndex+4)
+					}
 				}
 			}
 			i++
@@ -390,14 +415,16 @@ func (e *Encoder) compressBlock(ctx context.Context, w *bitWriter, input []byte,
 			extension++
 		}
 		if extension > 0 {
-			index := e.appendNode(i+consumed, extension, i, consumed+extension, StringExtension)
-			e.linkChild(match, index+4)
+			if canAdd {
+				index := e.appendNode(i+consumed, extension, i, consumed+extension, StringExtension)
+				e.linkChild(match, index+4)
+			}
 			e.writeString(w, node.Codeword, extension)
 			previous = StringExtension
 			consumed += extension
 		} else {
 			e.writeString(w, node.Codeword, 0)
-			if consumed < e.options.MaximumStringLength {
+			if canAdd && consumed < e.options.MaximumStringLength {
 				index := e.appendNode(i+consumed, 1, i, consumed, Codeword)
 				e.linkChild(match, index+4)
 			}

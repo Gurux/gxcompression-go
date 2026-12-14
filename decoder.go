@@ -128,7 +128,7 @@ func (d *Decoder) notify(op Operation, value any, index int64, compressed string
 }
 
 func (d *Decoder) appendHistory(value byte) error {
-	if len(d.history) >= d.options.HistoryLimit {
+	if d.options.Mode == Stream && len(d.history) >= d.options.HistoryLimit {
 		return invalidData("history limit exceeded without REINIT")
 	}
 	d.history = append(d.history, value)
@@ -269,7 +269,7 @@ func (d *Decoder) DecodeBits(input string) ([]byte, error) {
 // Cancellation is checked between tokens and reads; callers must arrange for
 // cancellation of an already-blocked underlying Read or Write themselves.
 // src and dst must be distinct. Total output is unbounded; use a limiting writer
-// when processing untrusted input. History itself is bounded by HistoryLimit.
+// when processing untrusted input. Packet mode retains the entire decoded packet.
 func (d *Decoder) Decode(ctx context.Context, dst io.Writer, src io.Reader) error {
 	return d.decode(ctx, dst, src, "")
 }
@@ -341,6 +341,14 @@ func (d *Decoder) decode(ctx context.Context, dst io.Writer, src io.Reader, trac
 			if r.err != nil {
 				return r.err
 			}
+			if d.options.Mode == Packet {
+				if _, ok := r.peek(); ok {
+					return invalidData("trailing data after packet FLUSH")
+				}
+				if r.err != nil {
+					return r.err
+				}
+			}
 			if err = ctx.Err(); err != nil {
 				return err
 			}
@@ -352,6 +360,9 @@ func (d *Decoder) decode(ctx context.Context, dst io.Writer, src io.Reader, trac
 				return err
 			}
 			endedWithFlush = true
+			if d.options.Mode == Packet {
+				return d.notify(End, nil, r.position, traceBits)
+			}
 		case 2:
 			next, ok := r.peek()
 			if !ok {
@@ -378,6 +389,9 @@ func (d *Decoder) decode(ctx context.Context, dst io.Writer, src io.Reader, trac
 				return err
 			}
 		case 3:
+			if d.options.Mode == Packet {
+				return invalidData("REINIT is invalid in packet mode")
+			}
 			if err = ctx.Err(); err != nil {
 				return err
 			}
